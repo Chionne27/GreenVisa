@@ -1,25 +1,23 @@
 const express = require("express");
-const cors = require('cors');
-const cookieParser = require('cookie-parser');
 const jwt = require("jsonwebtoken");
 const nodemailer = require("nodemailer");
 const pool = require("./db"); // Your database connection pool
 const bcrypt = require("bcryptjs");
 const crypto = require("crypto");
-const multer = require("multer");
-const fs = require('fs');
-const path = require("path");
+const fs = require("fs");
 require("dotenv").config();
 const stripe = require('stripe')(process.env.STRIPE_PRIVATE_KEY);
-const cron = require('node-cron');
 const pricingFunctions = require('./priceCalculator');
-const bodyParser = require('body-parser');
-const { JSDOM } = require('jsdom');
-const createDOMPurify = require('dompurify');
 const { disconnect } = require("process");
 const { v4: uuidv4 } = require('uuid');
 const { user } = require("pg/lib/defaults");
 const validate = require('validate-vat');
+
+const { applyCoreMiddleware } = require('./src/config/applyCoreMiddleware');
+const DOMPurify = require('./src/config/dompurify');
+const { upload } = require('./src/config/upload');
+const { registerMaintenanceJobs } = require('./src/jobs/maintenanceJobs');
+const { authenticateJWT, authenticateAdmin, secretKey } = require('./src/middleware/auth');
 
 const port = 8080;
 
@@ -28,140 +26,8 @@ const pass_sender = process.env.PASS_SENDER;
 
 const app = express();
 
-DOMPurify = createDOMPurify(new JSDOM().window);
-
-
-app.use(express.static("img"));
-
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => {
-    const uploadPath = path.join(__dirname, 'uploaded_img');
-    if (!fs.existsSync(uploadPath)) {
-      fs.mkdirSync(uploadPath, { recursive: true });
-    }
-    cb(null, uploadPath);
-  },
-  filename: (req, file, cb) => {
-    cb(null, Date.now() + path.extname(file.originalname));
-  },
-});
-
-
-const upload = multer({ storage: storage });
-
-app.use('/uploaded_img', express.static(path.join(__dirname, 'uploaded_img')));
-
-const secretKey = process.env.SECRET_KEY;
-
-//const purify = DOMPurify(window);
-app.use(cookieParser());
-app.use(express.json());
-app.use(cors({
-  origin: ['http://localhost:5173', 'http://vps-0fde778b.vps.ovh.net:5173'],
-  credentials: true
-}));
-app.use(express.urlencoded({ extended: true }));
-app.use(bodyParser.json());
-
-// Middleware per la gestione dei cookie per gli utenti non autenticati
-app.use((req, res, next) => {
-  const token = req.cookies.accessToken;
-
-  if (!token) {
-    let sessionId = req.cookies.sessionId;
-
-    if (!sessionId) {
-      sessionId = '_' + Math.random().toString(36).substr(2, 9);
-      res.cookie('sessionId', sessionId, {
-        httpOnly: false,
-        secure: false,
-        sameSite: 'Lax',
-        maxAge: 3 * 24 * 60 * 60 * 1000 // 3 days 
-      });
-    }
-  }
-
-  next();
-});
-
-// Middleware to verify JWT token
-const authenticateJWT = (req, res, next) => {
-  const token = req.cookies.accessToken || req.cookies.recoveryToken || null; // Prendi il token presente dal cookie
-  if (token) {
-    jwt.verify(token, secretKey, (err, user) => {
-      if (err) {
-        console.error("Errore di verifica del token:", err);
-
-        if (err.name === "TokenExpiredError") {
-          res.clearCookie('accessToken', {
-            httpOnly: false,
-            secure: false,  // Impostalo su true se stai usando HTTPS
-            sameSite: 'Lax'
-          });
-          return res.status(401).json({ msg: "Sessione scaduta, rieffettua il login per continuare" });
-        }
-
-        return res.sendStatus(403); // Token non valido
-      }
-
-      req.user = user;
-      next();
-    });
-  } else {
-    console.error("Nessun token fornito");
-    res.sendStatus(401); // Unauthorized
-  }
-};
-
-
-//only for admin
-function authenticateAdmin(req, res, next) {
-  if (req.user && req.user.role === "administrator") {
-    next();
-  } else {
-    res.status(403).json({ msg: "Non hai i permessi per accedere a questa risorsa" });
-  }
-}
-
-const cleanUpCart = async () => {
-  try {
-    await pool.query(`
-      DELETE FROM cart
-      WHERE session_id IS NOT NULL
-      AND user_id IS NULL
-    `);
-    //console.log('Pulizia del carrello completata.');
-  } catch (error) {
-    console.error('Errore nella pulizia del carrello:', error);
-  }
-};
-
-cron.schedule('0 0 */3 * *', cleanUpCart);
-
-async function deleteExpiredPromoCodes() {
-  try {
-    const currentDate = new Date();
-    const isoDateString = currentDate.toISOString();
-
-    const query = `
-          DELETE FROM promocodes
-          WHERE expiration <= NOW()
-      `;
-
-    const values = [isoDateString];
-    const result = await pool.query(query);
-
-    //console.log(`Deleted ${result.rowCount} expired promo codes`);
-  } catch (error) {
-    console.error('Error deleting expired promo codes:', error);
-  }
-};
-
-// Cancel all expired promo codes every 1 hour
-cron.schedule('0 * * * *', () => {
-  //console.log('Running scheduled job to delete expired promo codes');
-  deleteExpiredPromoCodes();
-});
+applyCoreMiddleware(app);
+registerMaintenanceJobs(pool);
 
 app.get('/api/authenticated', authenticateJWT, (req, res) => {
   return res.status(200).json({ msg: 'Utente autenticato', user: req.user }); // 200 OK
